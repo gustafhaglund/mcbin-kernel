@@ -84,6 +84,9 @@ jobs:
           # bindeb-pkg lägger paketen i föräldrakatalogen.
           # Eftersom föregående steg kördes i linux-${VERSION}, ligger de nu i GITHUB_WORKSPACE (roten).
           # Vi ser till att vi är i roten, hashar alla .deb och skapar beviset.
+          # Vi eliminerar även farliga och onödiga paket (libc-dev och debug) 
+          # innan vi hashar och publicerar, för att skydda SBC:ns OS-beroenden.
+          rm -f *libc-dev*.deb *-dbg*.deb
           sha256sum *.deb > sha256sums.txt
 
           # Skriv ut i CI-loggen för full transparens
