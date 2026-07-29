@@ -52,7 +52,7 @@ jobs:
           wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${VERSION}.tar.xz"
           wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
 
-          gpg --locate-keys torvalds@kernel.org gregkh@kernel.org
+          gpg --locate-keys torvalds@kernel.org gregkh@kernel.org sashal@kernel.org
           gpg --verify sha256sums.asc
           grep "linux-${VERSION}.tar.xz" sha256sums.asc | sha256sum -c -
 
