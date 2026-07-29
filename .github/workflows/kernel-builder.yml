@@ -78,11 +78,24 @@ jobs:
 
           ccache -s
 
+      - name: Generera kryptografiska checksummor
+        if: steps.version_check.outputs.build_required == 'true'
+        run: |
+          # bindeb-pkg lägger paketen i föräldrakatalogen.
+          # Eftersom föregående steg kördes i linux-${VERSION}, ligger de nu i GITHUB_WORKSPACE (roten).
+          # Vi ser till att vi är i roten, hashar alla .deb och skapar beviset.
+          sha256sum *.deb > sha256sums.txt
+
+          # Skriv ut i CI-loggen för full transparens
+          cat sha256sums.txt
+
       - name: Publicera GitHub Release
         if: steps.version_check.outputs.build_required == 'true'
         uses: softprops/action-gh-release@v1
         with:
           tag_name: "v${{ steps.version_check.outputs.kernel_version }}"
           name: "Linux Kernel ${{ steps.version_check.outputs.kernel_version }}"
-          files: "*.deb"
+          files: |
+            *.deb
+            sha256sums.txt
           fail_on_unmatched_files: true
