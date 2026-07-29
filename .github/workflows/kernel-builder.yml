@@ -1,0 +1,83 @@
+name: Linux Kernel 6.1 ARM64 Builder
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write # Krävs för att GITHUB_TOKEN ska få skapa en Release
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Identifiera senaste 6.1.x release
+        id: version_check
+        run: |
+          LATEST=$(curl -s https://www.kernel.org/releases.json | jq -r '.releases[] | select(.version | startswith("6.1.")) | .version' | head -n1)
+          echo "kernel_version=$LATEST" >> $GITHUB_OUTPUT
+
+          # Undersök via API om releasen redan existerar
+          if gh release view "v$LATEST" >/dev/null 2>&1; then
+            echo "build_required=false" >> $GITHUB_OUTPUT
+          else
+            echo "build_required=true" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Installera beroenden
+        if: steps.version_check.outputs.build_required == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev crossbuild-essential-arm64 lz4 dpkg-dev gnupg libelf-dev pahole ccache wget xz-utils
+
+      - name: Konfigurera ccache
+        if: steps.version_check.outputs.build_required == 'true'
+        uses: actions/cache@v3
+        with:
+          path: ~/.cache/ccache
+          key: kernel-ccache-${{ steps.version_check.outputs.kernel_version }}
+          restore-keys: |
+            kernel-ccache-
+
+      - name: Ladda ner och verifiera källkod (PGP)
+        if: steps.version_check.outputs.build_required == 'true'
+        run: |
+          VERSION=${{ steps.version_check.outputs.kernel_version }}
+          wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${VERSION}.tar.xz"
+          wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
+
+          gpg --locate-keys torvalds@kernel.org gregkh@kernel.org
+          gpg --verify sha256sums.asc
+          grep "linux-${VERSION}.tar.xz" sha256sums.asc | sha256sum -c -
+
+          tar -xf "linux-${VERSION}.tar.xz"
+
+      - name: Kompilera och paketera
+        if: steps.version_check.outputs.build_required == 'true'
+        run: |
+          VERSION=${{ steps.version_check.outputs.kernel_version }}
+          cd linux-${VERSION}
+          cp ../kernel-configs/config-6.1-arm64 .config
+
+          export PATH="/usr/lib/ccache:$PATH"
+          export CCACHE_DIR=~/.cache/ccache
+
+          make ARCH=arm64 CROSS_COMPILE="ccache aarch64-linux-gnu-" olddefconfig
+          make ARCH=arm64 CROSS_COMPILE="ccache aarch64-linux-gnu-" -j$(nproc) bindeb-pkg KDEB_PKGVERSION=1.${{ github.run_number }}
+
+          ccache -s
+
+      - name: Publicera GitHub Release
+        if: steps.version_check.outputs.build_required == 'true'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: "v${{ steps.version_check.outputs.kernel_version }}"
+          name: "Linux Kernel ${{ steps.version_check.outputs.kernel_version }}"
+          files: "*.deb"
+          fail_on_unmatched_files: true

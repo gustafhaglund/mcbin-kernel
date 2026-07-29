@@ -1,0 +1,13 @@
+# Byggartefakter
+*.deb
+*.buildinfo
+*.changes
+*.tar.xz
+*.tar.gz
+
+# Extraherad källkodskatalog från kernel.org
+linux-*/
+
+# Ccache och lokala byggkataloger
+.cache/
+build/
