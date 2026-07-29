@@ -52,7 +52,12 @@ jobs:
           wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${VERSION}.tar.xz"
           wget "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
 
-          gpg --locate-keys torvalds@kernel.org gregkh@kernel.org sashal@kernel.org
+          # Hämta Linux-kärnans officiella, kompletta nyckelring
+          git clone -q https://git.kernel.org/pub/scm/docs/kernel/pgpkeys.git
+
+          # Importera samtliga maintainer-nycklar till den lokala GPG-instansen
+          gpg --quiet --import pgpkeys/keys/*.asc
+
           gpg --verify sha256sums.asc
           grep "linux-${VERSION}.tar.xz" sha256sums.asc | sha256sum -c -
 
