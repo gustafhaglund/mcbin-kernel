@@ -1,39 +1,39 @@
-# Systemarkitektur: Automatiserad Kärnkompilering (Linux 6.1 ARM64)
+# System Architecture: Automated Kernel Compilation (Linux 6.1 ARM64)
 
-## Systembeskrivning
-Detta repository utgör tillverkningsmotorn för en asynkron, decentraliserad och kryptografiskt säkrad pipeline. Systemet korskompilerar Linux-kärnan (6.1.x) för ARM64 och distribuerar resultatet via GitHub Releases. Macchiatobin agerar autonom klient, verifierar integriteten och installerar uppdateringen lokalt.
+## System Description
+This GitHub workflow repo cross-compiles the Linux kernel (6.1.x) for ARM64 and distributes the output via GitHub Releases. The single-board computer (SBC) acts as an autonomous client; it verifies data integrity and installs the update locally.
 
-## Arkitektur och Informationsflöde (Direkt Pull-Modell)
+## Architecture and Data Flow (Direct Pull Model)
 
-1. **Tillverkning & Validering (GitHub Actions):** Tidsstyrd cron-trigger. Systemet hämtar officiell källkod, verifierar signaturer mot `kernel.org`:s Git-nyckelring, och korskompilerar deterministiskt via `ccache`. Farliga paket (som `libc-dev` och debug) elimineras.
-2. **Kryptografisk Låsning (GHA):** Resterande binärer (Image, Headers) hashas atomiskt (`sha256sums.txt`).
-3. **Immutabel Lagring (GitHub Releases):** Binärer och hash publiceras som en Release i detta privata repo.
-4. **Hämtning & Verifikation (SBC):** Ett root-cronjobb på enkortsdatorn frågar GitHubs API via en read-only token. Om ny release detekteras laddas filerna ner och den matematiska hashen valideras omedelbart innan systemet rörs.
-5. **Atomisk Installation & Larm (SBC):** Paketen installeras direkt via `dpkg -i`. OS-flaggan `/var/run/reboot-required` (MOTD) sätts, och ett asynkront larm skickas via `s-nail` till administratören.
+1. **Production & Validation (GitHub Actions):** Triggered by a cron schedule. The system fetches the official source code, verifies signatures against the `kernel.org` Git keyring, and cross-compiles deterministically using `ccache`. Unnecessary or hazardous packages (like `libc-dev` and debug binaries) are explicitly eliminated.
+2. **Cryptographic Lock (GitHub Actions):** The remaining binaries (Image, Headers) are atomically hashed (`sha256sums.txt`).
+3. **Immutable Storage (GitHub Releases):** The binaries and the hash file are published as a Release in this private repository.
+4. **Retrieval & Verification (SBC):** A local root cron job on the target board queries the GitHub API using a read-only token. If a new release is detected, the files are downloaded and the mathematical hash is validated *before* any system modifications occur.
+5. **Atomic Installation & Alerting (SBC):** The packages are installed directly via `dpkg -i`. The operating system reboot flag (`/var/run/reboot-required`) is set, and an asynchronous alert is sent to the administrator via `s-nail`.
 
-## Operationella Beroenden (State & Secrets)
+## Operational Dependencies (State & Secrets)
 
-| Miljö | Beroende / Nyckel | Funktion och Placering |
+| Environment | Dependency / Key | Function and Location |
 | :--- | :--- | :--- |
-| **GitHub Repo** | `GITHUB_TOKEN` | Inbyggd i GHA. Kräver `permissions: contents: write` i YAML för att skapa Releases. Inga andra secrets används. |
-| **SBC (Klient)** | Fine-grained PAT | Lästoken med "Contents: Read" till detta specifika repo. Lagrad lokalt i `/root/.github_token` (chmod 400). |
-| **SBC (Klient)** | `s-nail` konfiguration | MTA för notifiering via `/etc/s-nail.rc`, länkad mot extern SMTP (port 587/465). |
-| **SBC (Klient)** | `jq` | JSON-parser installerad (`apt install jq`) för deterministisk tolkning av GitHubs API. |
+| **GitHub Repo** | `GITHUB_TOKEN` | Built into GHA. Requires `permissions: contents: write` in YAML to create Releases. No other secrets are used. |
+| **SBC (Client)** | Fine-grained PAT | Read-only token scoped strictly to "Contents: Read" for this specific repository. Stored locally at `/root/.github_token` (chmod 400). |
+| **SBC (Client)** | `s-nail` configuration | Mail Transfer Agent for notifications via `/etc/s-nail.rc`, linked to an external SMTP relay (port 587/465). |
+| **SBC (Client)** | `jq` | JSON parser installed (`apt install jq`) for deterministic evaluation of GitHub API responses. |
 
-## Konfigurationshantering (Single Source of Truth)
-Repositoryt styrs enbart av en konfigurationsfil. För att modifiera kärnans beteende:
+## Configuration Management (Single Source of Truth)
+The repository is governed exclusively by one configuration file. To modify the kernel's behavior:
 
-1. Modifera inställningar lokalt: `make ARCH=arm64 menuconfig`.
-2. Spara ett minimalt delta: `make ARCH=arm64 savedefconfig`.
-3. Ersätt filen `kernel-configs/config-6.1-arm64` med din genererade `defconfig`.
-4. Checka in filen. Cron/GHA kommer därefter bygga framtida kärnor med dessa flaggor.
+1. Modify settings locally: `make ARCH=arm64 menuconfig`.
+2. Save a minimal delta configuration: `make ARCH=arm64 savedefconfig`.
+3. Replace the file `kernel-configs/config-6.1-arm64` with your generated `defconfig`.
+4. Commit the file. Cron and GitHub Actions will build all future kernels using these exact parameters.
 
-## Återställning och Felsökning
-När systemet fallerar, följ denna matris för att identifiera rot-orsaken:
+## Recovery and Diagnostics (Inversion)
+When the system fails, use this matrix to identify the root cause:
 
-| Felsymptom | Kausalt Ursprung | Korrigerande Åtgärd |
+| Failure Symptom | Causal Origin | Corrective Action |
 | :--- | :--- | :--- |
-| **GHA: "Can't check signature"** | Nya PGP-nycklar har lags till uppströms utan att uppdatera `pgpkeys.git`, eller problem med `kernel.org`:s Git-repo. | Kontrollera GHA-loggarna. Om tillfälligt Git-fel, invänta nästa cron-jobb. |
-| **SBC: Uppdatering sker ej** | Token (`.github_token`) har löpt ut eller raderats. | Kontrollera loggen (`cat /var/log/update-kernel.log`). Generera ny PAT i GitHub och uppdatera `/root/.github_token`. |
-| **SBC: Installation kraschar** | Utrymmet på `/boot` (FAT32/ext4) är uttömt. | Det lokala skriptet har en Margin of Safety (>40MB krav). Rensa bort gamla oanvända kärnor manuellt om varningen triggas. |
-| **SBC: Inga mejllarm** | SMTP-lösenordet i `/etc/s-nail.rc` har ändrats, eller leverantören blockerar porten. | Kör `echo "test" \| s-nail -s "Test" din@epost.se -v` för att diagnostisera SMTP-felet. |
+| **GHA: "Can't check signature"** | New PGP keys were added upstream without updating `pgpkeys.git`, or there is an issue with the `kernel.org` Git repository. | Check GHA logs. If it is a transient Git failure, wait for the next scheduled cron job. |
+| **SBC: No update occurs** | The token (`.github_token`) has expired or been deleted. | Check the local log (`cat /var/log/update-kernel.log`). Generate a new PAT in GitHub and update `/root/.github_token`. |
+| **SBC: Installation crashes** | Disk space on `/boot` (FAT32/ext4) is exhausted. | The local script enforces a margin of safety (>50MB requirement). Manually purge old, unused kernels if this warning triggers. |
+| **SBC: No email alerts** | The SMTP password in `/etc/s-nail.rc` was changed, or the provider is blocking the port. | Run `echo "test" \| s-nail -s "Test" your@email.com -v` to diagnose the SMTP network error. |
