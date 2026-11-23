@@ -18,8 +18,7 @@ jobs:
       - name: Identifiera senaste 6.1.x release
         id: version_check
         run: |
-          #LATEST=$(curl -s https://www.kernel.org/releases.json | jq -r '.releases[] | select(.version | startswith("6.1.")) | .version' | head -n1)
-          LATEST="6.1.190"
+          LATEST=$(curl -s https://www.kernel.org/releases.json | jq -r '.releases[] | select(.version | startswith("6.1.")) | .version' | head -n1)
           echo "kernel_version=$LATEST" >> $GITHUB_OUTPUT
 
           # Undersök via API om releasen redan existerar
