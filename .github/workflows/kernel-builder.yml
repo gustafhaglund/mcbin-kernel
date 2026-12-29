@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -34,7 +34,7 @@ jobs:
         if: steps.version_check.outputs.build_required == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev crossbuild-essential-arm64 lz4 dpkg-dev gnupg libelf-dev pahole ccache wget xz-utils
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev crossbuild-essential-arm64 gcc-15-plugin-dev-aarch64-linux-gnu lz4 dpkg-dev gnupg libelf-dev pahole ccache wget xz-utils
 
       - name: Konfigurera ccache
         if: steps.version_check.outputs.build_required == 'true'
