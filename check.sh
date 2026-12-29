@@ -28,7 +28,12 @@ API_RESPONSE=$(curl -s -H "$AUTH_HEADER" "https://api.github.com/repos/$REPO/rel
 LATEST_TAG=$(echo "$API_RESPONSE" | jq -r '.tag_name // empty')
 CURRENT_TAG=$(cat "$WORK_DIR/.current_tag" 2>/dev/null || echo "none")
 
-if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" == "$CURRENT_TAG" ]; then
+if [ -z "$LATEST_TAG" ]; then
+    # Fail loudly: an expired token must not silently stop security updates.
+    echo "Fatal: No release returned by the GitHub API (expired token or rate limit?)." >&2
+    exit 1
+fi
+if [ "$LATEST_TAG" == "$CURRENT_TAG" ]; then
   exit 0
 fi
 
@@ -50,11 +55,13 @@ if [ ! -f "sha256sums.txt" ]; then
     exit 1
 fi
 
-sha256sum --check sha256sums.txt --ignore-missing || {
-    echo "Fatal: Cryptographic verification failed. The binary is corrupt."
+# Every listed file must exist and match, and no unlisted .deb may be present.
+if ! sha256sum --check --strict sha256sums.txt ||
+   [ "$(awk '{print $2}' sha256sums.txt | sed 's/^\*//' | sort)" != "$(printf '%s\n' *.deb | sort)" ]; then
+    echo "Fatal: Checksum verification failed or the package list does not match."
     rm -f *.deb sha256sums.txt
     exit 1
-}
+fi
 
 # 5. Ensure sufficient disk space in /boot (Heuristic: Requires >40MB free)
 # 'df -k' returns space in 1K blocks. 40000 = ~40MB.
