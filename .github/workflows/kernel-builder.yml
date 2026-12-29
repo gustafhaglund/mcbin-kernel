@@ -2,7 +2,7 @@ name: Linux Kernel 6.1 ARM64 Builder
 
 on:
   schedule:
-    - cron: "0 2 1,15 * *"
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Identifiera senaste 6.1.x release
         id: version_check
@@ -38,7 +38,7 @@ jobs:
 
       - name: Konfigurera ccache
         if: steps.version_check.outputs.build_required == 'true'
-        uses: actions/cache@v3
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: ~/.cache/ccache
           key: kernel-ccache-${{ steps.version_check.outputs.kernel_version }}
@@ -94,7 +94,7 @@ jobs:
 
       - name: Publicera GitHub Release
         if: steps.version_check.outputs.build_required == 'true'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           tag_name: "v${{ steps.version_check.outputs.kernel_version }}"
           name: "Linux Kernel ${{ steps.version_check.outputs.kernel_version }}"
