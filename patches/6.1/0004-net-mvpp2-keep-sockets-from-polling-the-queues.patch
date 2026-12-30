@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 11:42:03 +0000
+Subject: [PATCH 4/4] net: mvpp2: keep sockets from polling the queues
+
+mvpp2_poll() has to run on the CPU of its queue vector. It reads the sent
+counter of the CPU that it runs on, but frees buffers from the ring of the
+vector, without a lock. The interrupts are bound to their CPU. A socket
+that polls (SO_BUSY_POLL) is not, and calls mvpp2_poll() from where it runs.
+The driver then says "wrong cpu on the end of Tx processing" and frees
+buffers that are still to be sent.
+
+With byte queue limits the wrong count also hits a BUG_ON() in
+dql_completed().
+
+Linux 6.1 wants CAP_NET_ADMIN to switch this on for a socket, 6.18 does not.
+
+Leave the vectors out of busy polling. Threaded NAPI, which root can switch
+on in sysfs, has the same problem and is not covered.
+
+Seen with napi_busy_loop() against a software model of the queues: 6.18.71
+crashes without any of the other changes. Not tested on hardware.
+---
+ drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+index ca6f4b7..96255d5 100644
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+@@ -5837,6 +5837,15 @@ static const struct ethtool_ops mvpp2_eth_tool_ops = {
+ /* Used for PPv2.1, or PPv2.2 with the old Device Tree binding that
+  * had a single IRQ defined per-port.
+  */
++static void mvpp2_napi_add(struct mvpp2_port *port, struct mvpp2_queue_vector *v)
++{
++	/* The sent counters and the per-CPU rings are read without a lock by the
++	 * CPU that the interrupt is bound to. A socket would poll on any CPU.
++	 */
++	set_bit(NAPI_STATE_NO_BUSY_POLL, &v->napi.state);
++	netif_napi_add(port->dev, &v->napi, mvpp2_poll);
++}
++
+ static int mvpp2_simple_queue_vectors_init(struct mvpp2_port *port,
+ 					   struct device_node *port_node)
+ {
+@@ -5851,7 +5860,7 @@ static int mvpp2_simple_queue_vectors_init(struct mvpp2_port *port,
+ 	v->irq = irq_of_parse_and_map(port_node, 0);
+ 	if (v->irq <= 0)
+ 		return -EINVAL;
+-	netif_napi_add(port->dev, &v->napi, mvpp2_poll);
++	mvpp2_napi_add(port, v);
+ 
+ 	port->nqvecs = 1;
+ 
+@@ -5911,7 +5920,7 @@ static int mvpp2_multi_queue_vectors_init(struct mvpp2_port *port,
+ 			goto err;
+ 		}
+ 
+-		netif_napi_add(port->dev, &v->napi, mvpp2_poll);
++		mvpp2_napi_add(port, v);
+ 	}
+ 
+ 	return 0;

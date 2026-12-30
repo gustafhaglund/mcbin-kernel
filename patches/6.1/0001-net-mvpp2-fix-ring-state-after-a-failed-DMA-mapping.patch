@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 10:53:03 +0000
+Subject: [PATCH 1/4] net: mvpp2: fix ring state after a failed DMA mapping
+
+When a buffer of a packet cannot be mapped, the driver takes back
+descriptors from the physical queue. They were taken from the aggregated
+queue of the CPU. The next packet is then written after the stale
+descriptors, while the hardware is told only how many new ones there are,
+so it sends the stale ones.
+
+The software ring is not taken back either. Its put index stays ahead, so
+from then on each completion frees the buffer of an older packet.
+
+mvpp2_txq_desc_put() also goes one descriptor too far when it wraps:
+last_desc is already the size minus one.
+
+Take back the descriptors of the aggregated queue, and the buffers of the
+software ring with them.
+
+Tested only against a software model of the queues, not on hardware.
+
+Fixes: 3f518509dedc ("ethernet: Add new driver for Marvell Armada 375 network unit")
+---
+ .../net/ethernet/marvell/mvpp2/mvpp2_main.c   | 53 +++++++++----------
+ 1 file changed, 25 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+index d896d63..c672852 100644
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+@@ -2574,7 +2574,7 @@ static int mvpp2_txq_reserved_desc_num_proc(struct mvpp2_port *port,
+ static void mvpp2_txq_desc_put(struct mvpp2_tx_queue *txq)
+ {
+ 	if (txq->next_desc_to_proc == 0)
+-		txq->next_desc_to_proc = txq->last_desc - 1;
++		txq->next_desc_to_proc = txq->last_desc;
+ 	else
+ 		txq->next_desc_to_proc--;
+ }
+@@ -3702,7 +3702,7 @@ mvpp2_xdp_submit_frame(struct mvpp2_port *port, u16 txq_id,
+ 					  xdpf->len, DMA_TO_DEVICE);
+ 
+ 		if (unlikely(dma_mapping_error(port->dev->dev.parent, dma_addr))) {
+-			mvpp2_txq_desc_put(txq);
++			mvpp2_txq_desc_put(aggr_txq);
+ 			ret = MVPP2_XDP_DROPPED;
+ 			goto out;
+ 		}
+@@ -4093,21 +4093,23 @@ err_drop_frame_retired:
+ 	return rx_todo;
+ }
+ 
+-static inline void
+-tx_desc_unmap_put(struct mvpp2_port *port, struct mvpp2_tx_queue *txq,
+-		  struct mvpp2_tx_desc *desc)
++/* Take back the last @num buffers of a packet that could not be mapped */
++static void mvpp2_tx_unwind(struct mvpp2_port *port,
++			    struct mvpp2_tx_queue *aggr_txq,
++			    struct mvpp2_txq_pcpu *txq_pcpu, int num)
+ {
+-	unsigned int thread = mvpp2_cpu_to_thread(port->priv, smp_processor_id());
+-	struct mvpp2_txq_pcpu *txq_pcpu = per_cpu_ptr(txq->pcpu, thread);
++	while (num--) {
++		struct mvpp2_txq_pcpu_buf *tx_buf;
+ 
+-	dma_addr_t buf_dma_addr =
+-		mvpp2_txdesc_dma_addr_get(port, desc);
+-	size_t buf_sz =
+-		mvpp2_txdesc_size_get(port, desc);
+-	if (!IS_TSO_HEADER(txq_pcpu, buf_dma_addr))
+-		dma_unmap_single(port->dev->dev.parent, buf_dma_addr,
+-				 buf_sz, DMA_TO_DEVICE);
+-	mvpp2_txq_desc_put(txq);
++		if (txq_pcpu->txq_put_index == 0)
++			txq_pcpu->txq_put_index = txq_pcpu->size;
++		tx_buf = txq_pcpu->buffs + --txq_pcpu->txq_put_index;
++
++		if (!IS_TSO_HEADER(txq_pcpu, tx_buf->dma))
++			dma_unmap_single(port->dev->dev.parent, tx_buf->dma,
++					 tx_buf->size, DMA_TO_DEVICE);
++		mvpp2_txq_desc_put(aggr_txq);
++	}
+ }
+ 
+ static void mvpp2_txdesc_clear_ptp(struct mvpp2_port *port,
+@@ -4222,7 +4224,7 @@ static int mvpp2_tx_frag_process(struct mvpp2_port *port, struct sk_buff *skb,
+ 					      skb_frag_size(frag),
+ 					      DMA_TO_DEVICE);
+ 		if (dma_mapping_error(port->dev->dev.parent, buf_dma_addr)) {
+-			mvpp2_txq_desc_put(txq);
++			mvpp2_txq_desc_put(aggr_txq);
+ 			goto cleanup;
+ 		}
+ 
+@@ -4245,10 +4247,7 @@ cleanup:
+ 	/* Release all descriptors that were used to map fragments of
+ 	 * this packet, as well as the corresponding DMA mappings
+ 	 */
+-	for (i = i - 1; i >= 0; i--) {
+-		tx_desc = txq->descs + i;
+-		tx_desc_unmap_put(port, txq, tx_desc);
+-	}
++	mvpp2_tx_unwind(port, aggr_txq, txq_pcpu, i);
+ 
+ 	return -ENOMEM;
+ }
+@@ -4296,7 +4295,7 @@ static inline int mvpp2_tso_put_data(struct sk_buff *skb,
+ 	buf_dma_addr = dma_map_single(dev->dev.parent, tso->data, sz,
+ 				      DMA_TO_DEVICE);
+ 	if (unlikely(dma_mapping_error(dev->dev.parent, buf_dma_addr))) {
+-		mvpp2_txq_desc_put(txq);
++		mvpp2_txq_desc_put(aggr_txq);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -4322,7 +4321,7 @@ static int mvpp2_tx_tso(struct sk_buff *skb, struct net_device *dev,
+ 			struct mvpp2_txq_pcpu *txq_pcpu)
+ {
+ 	struct mvpp2_port *port = netdev_priv(dev);
+-	int hdr_sz, i, len, descs = 0;
++	int hdr_sz, len, descs = 0;
+ 	struct tso_t tso;
+ 
+ 	/* Check number of available descriptors */
+@@ -4360,10 +4359,8 @@ static int mvpp2_tx_tso(struct sk_buff *skb, struct net_device *dev,
+ 	return descs;
+ 
+ release:
+-	for (i = descs - 1; i >= 0; i--) {
+-		struct mvpp2_tx_desc *tx_desc = txq->descs + i;
+-		tx_desc_unmap_put(port, txq, tx_desc);
+-	}
++	/* The last one failed, and has been put back */
++	mvpp2_tx_unwind(port, aggr_txq, txq_pcpu, descs - 1);
+ 	return 0;
+ }
+ 
+@@ -4415,7 +4412,7 @@ static netdev_tx_t mvpp2_tx(struct sk_buff *skb, struct net_device *dev)
+ 	buf_dma_addr = dma_map_single(dev->dev.parent, skb->data,
+ 				      skb_headlen(skb), DMA_TO_DEVICE);
+ 	if (unlikely(dma_mapping_error(dev->dev.parent, buf_dma_addr))) {
+-		mvpp2_txq_desc_put(txq);
++		mvpp2_txq_desc_put(aggr_txq);
+ 		frags = 0;
+ 		goto out;
+ 	}
+@@ -4437,7 +4434,7 @@ static netdev_tx_t mvpp2_tx(struct sk_buff *skb, struct net_device *dev)
+ 
+ 		/* Continue with other skb fragments */
+ 		if (mvpp2_tx_frag_process(port, skb, aggr_txq, txq)) {
+-			tx_desc_unmap_put(port, txq, tx_desc);
++			mvpp2_tx_unwind(port, aggr_txq, txq_pcpu, 1);
+ 			frags = 0;
+ 		}
+ 	}

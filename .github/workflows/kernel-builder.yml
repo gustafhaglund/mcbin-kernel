@@ -22,7 +22,7 @@ jobs:
           echo "kernel_version=$LATEST" >> $GITHUB_OUTPUT
 
           # Undersök via API om releasen redan existerar
-          if gh release view "v$LATEST" >/dev/null 2>&1; then
+          if gh release view "v$LATEST-mvpp2" >/dev/null 2>&1; then
             echo "build_required=false" >> $GITHUB_OUTPUT
           else
             echo "build_required=true" >> $GITHUB_OUTPUT
@@ -63,6 +63,16 @@ jobs:
 
           tar -xf "linux-${VERSION}.tar.xz"
 
+      # Stoppar bygget om en patch inte längre passar exakt.
+      - name: Lägg på patcharna för mvpp2
+        if: steps.version_check.outputs.build_required == 'true'
+        run: |
+          cd linux-${{ steps.version_check.outputs.kernel_version }}
+          for p in ../patches/6.1/*.patch; do
+            echo "$p"
+            patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"
+          done
+
       - name: Kompilera och paketera
         if: steps.version_check.outputs.build_required == 'true'
         run: |
@@ -73,8 +83,9 @@ jobs:
           export PATH="/usr/lib/ccache:$PATH"
           export CCACHE_DIR=~/.cache/ccache
 
+          # LOCALVERSION ger kärnan ett eget namn, så att den installeras bredvid den vanliga.
           make ARCH=arm64 CROSS_COMPILE="ccache aarch64-linux-gnu-" olddefconfig
-          make ARCH=arm64 CROSS_COMPILE="ccache aarch64-linux-gnu-" -j$(nproc) bindeb-pkg KDEB_PKGVERSION=1.${{ github.run_number }}
+          make ARCH=arm64 CROSS_COMPILE="ccache aarch64-linux-gnu-" -j$(nproc) bindeb-pkg LOCALVERSION=-mvpp2 KDEB_PKGVERSION=1.${{ github.run_number }}
 
           ccache -s
 
@@ -96,8 +107,11 @@ jobs:
         if: steps.version_check.outputs.build_required == 'true'
         uses: softprops/action-gh-release@v1
         with:
-          tag_name: "v${{ steps.version_check.outputs.kernel_version }}"
-          name: "Linux Kernel ${{ steps.version_check.outputs.kernel_version }}"
+          tag_name: "v${{ steps.version_check.outputs.kernel_version }}-mvpp2"
+          target_commitish: ${{ github.sha }}
+          # check.sh hämtar "latest", som aldrig är en prerelease: testkärnan installeras bara för hand.
+          prerelease: true
+          name: "Linux Kernel ${{ steps.version_check.outputs.kernel_version }} (mvpp2-test)"
           files: |
             *.deb
             sha256sums.txt

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 10:53:03 +0000
+Subject: [PATCH 2/4] net: mvpp2: add byte queue limits
+
+The driver stops a queue on the number of descriptors alone. With the
+default ring that is about 400 full frames, 5 ms at 1 Gbit/s, that the
+qdisc does not see.
+
+Each CPU completes the descriptors that it sent, so several can complete
+the same queue at once. dql_completed() does not allow that. mvneta takes
+the lock of the netdev queue for it. That will not do here: without TX
+interrupts, mvpp2_tx() completes while the lock is held. Give each queue
+a lock of its own.
+
+XDP frames are sent outside the stack's queues and are not counted.
+
+BQL cannot go below what one TX interrupt covers, 64 descriptors or 1 ms
+by default. "ethtool -C <dev> tx-usecs 200 tx-frames 32" lowers it more.
+
+This needs the preceding fix. Without it a failed DMA mapping leaves bytes
+that are never completed, or completes more than was sent, which is a
+BUG() in dql_completed().
+
+Tested against a software model of the queues, with lockdep and DMA API
+debugging. Without the lock, the test sees completions overlap. Not
+tested on hardware.
+---
+ drivers/net/ethernet/marvell/mvpp2/mvpp2.h    |  3 ++
+ .../net/ethernet/marvell/mvpp2/mvpp2_main.c   | 37 +++++++++++++++----
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/marvell/mvpp2/mvpp2.h b/drivers/net/ethernet/marvell/mvpp2/mvpp2.h
+index 50dc2fc..6722203 100644
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2.h
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2.h
+@@ -1437,6 +1437,9 @@ struct mvpp2_tx_queue {
+ 	/* Logical number of this Tx queue */
+ 	u8 log_id;
+ 
++	/* Any CPU can complete a queue, but BQL wants one at a time */
++	spinlock_t bql_lock;
++
+ 	/* Number of Tx DMA descriptors in the descriptor ring */
+ 	int size;
+ 
+diff --git a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+index c672852..6882ee7 100644
+--- a/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
++++ b/drivers/net/ethernet/marvell/mvpp2/mvpp2_main.c
+@@ -2807,11 +2807,14 @@ static void mvpp2_tx_time_coal_set(struct mvpp2_port *port)
+ }
+ 
+ /* Free Tx queue skbuffs */
+-static void mvpp2_txq_bufs_free(struct mvpp2_port *port,
+-				struct mvpp2_tx_queue *txq,
+-				struct mvpp2_txq_pcpu *txq_pcpu, int num)
++/* Returns the bytes that mvpp2_tx() has reported to BQL. XDP frames are not. */
++static unsigned int mvpp2_txq_bufs_free(struct mvpp2_port *port,
++					struct mvpp2_tx_queue *txq,
++					struct mvpp2_txq_pcpu *txq_pcpu,
++					int num, unsigned int *pkts)
+ {
+ 	struct xdp_frame_bulk bq;
++	unsigned int bytes = 0;
+ 	int i;
+ 
+ 	xdp_frame_bulk_init(&bq);
+@@ -2826,17 +2829,22 @@ static void mvpp2_txq_bufs_free(struct mvpp2_port *port,
+ 		    tx_buf->type != MVPP2_TYPE_XDP_TX)
+ 			dma_unmap_single(port->dev->dev.parent, tx_buf->dma,
+ 					 tx_buf->size, DMA_TO_DEVICE);
+-		if (tx_buf->type == MVPP2_TYPE_SKB && tx_buf->skb)
++		if (tx_buf->type == MVPP2_TYPE_SKB && tx_buf->skb) {
++			bytes += tx_buf->skb->len;
++			(*pkts)++;
+ 			dev_kfree_skb_any(tx_buf->skb);
+-		else if (tx_buf->type == MVPP2_TYPE_XDP_TX ||
+-			 tx_buf->type == MVPP2_TYPE_XDP_NDO)
++		} else if (tx_buf->type == MVPP2_TYPE_XDP_TX ||
++			   tx_buf->type == MVPP2_TYPE_XDP_NDO) {
+ 			xdp_return_frame_bulk(tx_buf->xdpf, &bq);
++		}
+ 
+ 		mvpp2_txq_inc_get(txq_pcpu);
+ 	}
+ 	xdp_flush_frame_bulk(&bq);
+ 
+ 	rcu_read_unlock();
++
++	return bytes;
+ }
+ 
+ static inline struct mvpp2_rx_queue *mvpp2_get_rx_queue(struct mvpp2_port *port,
+@@ -2860,6 +2868,8 @@ static void mvpp2_txq_done(struct mvpp2_port *port, struct mvpp2_tx_queue *txq,
+ 			   struct mvpp2_txq_pcpu *txq_pcpu)
+ {
+ 	struct netdev_queue *nq = netdev_get_tx_queue(port->dev, txq->log_id);
++	unsigned int pkts = 0, bytes;
++	unsigned long flags;
+ 	int tx_done;
+ 
+ 	if (txq_pcpu->thread != mvpp2_cpu_to_thread(port->priv, smp_processor_id()))
+@@ -2868,7 +2878,12 @@ static void mvpp2_txq_done(struct mvpp2_port *port, struct mvpp2_tx_queue *txq,
+ 	tx_done = mvpp2_txq_sent_desc_proc(port, txq);
+ 	if (!tx_done)
+ 		return;
+-	mvpp2_txq_bufs_free(port, txq, txq_pcpu, tx_done);
++	bytes = mvpp2_txq_bufs_free(port, txq, txq_pcpu, tx_done, &pkts);
++
++	/* Not the lock of nq: mvpp2_tx() can come here while it is held */
++	spin_lock_irqsave(&txq->bql_lock, flags);
++	netdev_tx_completed_queue(nq, pkts, bytes);
++	spin_unlock_irqrestore(&txq->bql_lock, flags);
+ 
+ 	txq_pcpu->count -= tx_done;
+ 
+@@ -3224,6 +3239,7 @@ static void mvpp2_txq_deinit(struct mvpp2_port *port,
+ static void mvpp2_txq_clean(struct mvpp2_port *port, struct mvpp2_tx_queue *txq)
+ {
+ 	struct mvpp2_txq_pcpu *txq_pcpu;
++	unsigned int pkts = 0;
+ 	int delay, pending;
+ 	unsigned int thread = mvpp2_cpu_to_thread(port->priv, get_cpu());
+ 	u32 val;
+@@ -3260,13 +3276,15 @@ static void mvpp2_txq_clean(struct mvpp2_port *port, struct mvpp2_tx_queue *txq)
+ 		txq_pcpu = per_cpu_ptr(txq->pcpu, thread);
+ 
+ 		/* Release all packets */
+-		mvpp2_txq_bufs_free(port, txq, txq_pcpu, txq_pcpu->count);
++		mvpp2_txq_bufs_free(port, txq, txq_pcpu, txq_pcpu->count, &pkts);
+ 
+ 		/* Reset queue */
+ 		txq_pcpu->count = 0;
+ 		txq_pcpu->txq_put_index = 0;
+ 		txq_pcpu->txq_get_index = 0;
+ 	}
++
++	netdev_tx_reset_queue(netdev_get_tx_queue(port->dev, txq->log_id));
+ }
+ 
+ /* Cleanup all Tx queues */
+@@ -4448,6 +4466,8 @@ out:
+ 		txq_pcpu->count += frags;
+ 		aggr_txq->count += frags;
+ 
++		netdev_tx_sent_queue(nq, skb->len);
++
+ 		/* Enable transmit */
+ 		wmb();
+ 		mvpp2_aggr_txq_pend_desc_add(port, frags);
+@@ -5997,6 +6017,7 @@ static int mvpp2_port_init(struct mvpp2_port *port)
+ 		txq->id = queue_phy_id;
+ 		txq->log_id = queue;
+ 		txq->done_pkts_coal = MVPP2_TXDONE_COAL_PKTS_THRESH;
++		spin_lock_init(&txq->bql_lock);
+ 		for (thread = 0; thread < priv->nthreads; thread++) {
+ 			txq_pcpu = per_cpu_ptr(txq->pcpu, thread);
+ 			txq_pcpu->thread = thread;
